@@ -19,130 +19,92 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
-use crate::interp::InterpF;
-use crate::utils::{FrameAccumulator, Sample};
-use dasp_frame::Frame;
+use crate::utils::Sample;
 use smallvec::{smallvec, SmallVec};
 
-use UpsamplingScanner::*;
+const TARGET_RATE: u32 = 192_000;
 
-#[derive(Debug)]
-enum UpsamplingScanner {
-    Mono2F(InterpF<24, 2, [f32; 1]>),
-    Stereo2F(InterpF<24, 2, [f32; 2]>),
-    Quad2F(InterpF<24, 2, [f32; 4]>),
-    Surround2F(InterpF<24, 2, [f32; 6]>),
-    OctoSurround2F(InterpF<24, 2, [f32; 8]>),
-    Mono4F(InterpF<12, 4, [f32; 1]>),
-    Stereo4F(InterpF<12, 4, [f32; 2]>),
-    Quad4F(InterpF<12, 4, [f32; 4]>),
-    Surround4F(InterpF<12, 4, [f32; 6]>),
-    OctoSurround4F(InterpF<12, 4, [f32; 8]>),
-    Generic2F(Box<[InterpF<24, 2, [f32; 1]>]>),
-    Generic4F(Box<[InterpF<12, 4, [f32; 1]>]>),
+// BS.1770-5 Annex 2: 48-tap, 4-phase interpolating FIR coefficients.
+const SPEC_COEFFS_4X: [[f32; 4]; 12] = [
+    [0.0017089843750, -0.0291748046875, -0.0189208984375, -0.0083007812500],
+    [0.0109863281250, 0.0292968750000, 0.0330810546875, 0.0148925781250],
+    [-0.0196533203125, -0.0517578125000, -0.0582275390625, -0.0266113281250],
+    [0.0332031250000, 0.0891113281250, 0.1015625000000, 0.0476074218750],
+    [-0.0594482421875, -0.1665039062500, -0.2003173828125, -0.1022949218750],
+    [0.1373291015625, 0.4650878906250, 0.7797851562500, 0.9721679687500],
+    [0.9721679687500, 0.7797851562500, 0.4650878906250, 0.1373291015625],
+    [-0.1022949218750, -0.2003173828125, -0.1665039062500, -0.0594482421875],
+    [0.0476074218750, 0.1015625000000, 0.0891113281250, 0.0332031250000],
+    [-0.0266113281250, -0.0582275390625, -0.0517578125000, -0.0196533203125],
+    [0.0148925781250, 0.0330810546875, 0.0292968750000, 0.0109863281250],
+    [-0.0083007812500, -0.0189208984375, -0.0291748046875, 0.0017089843750],
+];
+
+#[derive(Debug, Clone)]
+struct SpecInterp4F {
+    buf: [f32; 12],
+    position: usize,
 }
 
-impl UpsamplingScanner {
-    fn new(rate: u32, channels: u32) -> Option<Self> {
-        enum Factor {
-            Four,
-            Two,
-        }
-        let interp_factor = if rate < 96_000 {
-            Factor::Four
-        } else if rate < 192_000 {
-            Factor::Two
-        } else {
-            return None;
-        };
-
-        Some(match (channels as usize, interp_factor) {
-            (1, Factor::Two) => Mono2F(InterpF::new()),
-            (2, Factor::Two) => Stereo2F(InterpF::new()),
-            (4, Factor::Two) => Quad2F(InterpF::new()),
-            (6, Factor::Two) => Surround2F(InterpF::new()),
-            (8, Factor::Two) => OctoSurround2F(InterpF::new()),
-            (1, Factor::Four) => Mono4F(InterpF::new()),
-            (2, Factor::Four) => Stereo4F(InterpF::new()),
-            (4, Factor::Four) => Quad4F(InterpF::new()),
-            (6, Factor::Four) => Surround4F(InterpF::new()),
-            (8, Factor::Four) => OctoSurround4F(InterpF::new()),
-            (c, Factor::Two) => Generic2F(vec![InterpF::new(); c].into()),
-            (c, Factor::Four) => Generic4F(vec![InterpF::new(); c].into()),
-        })
-    }
-
-    pub fn check_true_peak<'a, T: Sample + 'a, S: crate::Samples<'a, T>>(
-        &mut self,
-        src: S,
-        peaks: &mut [f64],
-    ) {
-        macro_rules! tp_specialized_impl {
-            ( $channels:expr, $interpolator:expr ) => {{
-                const CHANNELS: usize = $channels;
-                assert!(src.channels() == CHANNELS && peaks.len() == CHANNELS);
-                let mut tmp_peaks = <[f32; CHANNELS]>::from_fn(|i| peaks[i] as f32);
-
-                src.foreach_frame(|frame: [T; CHANNELS]| {
-                    let frame_f32: [f32; CHANNELS] = Frame::map(frame, |s| s.to_sample::<f32>());
-                    for new_frame in &$interpolator.interpolate(frame_f32) {
-                        tmp_peaks.retain_max_samples(&Frame::map(*new_frame, |s| s.abs()));
-                    }
-                });
-                for (dst, src) in Iterator::zip(peaks.into_iter(), &tmp_peaks) {
-                    *dst = *src as f64;
-                }
-            }};
-        }
-
-        macro_rules! tp_generic_impl {
-            ( $interpolators:expr ) => {{
-                assert!(src.channels() == $interpolators.len() && src.channels() == peaks.len());
-                for (c, (interpolator, channel_peak)) in
-                    Iterator::zip($interpolators.iter_mut(), peaks.iter_mut()).enumerate()
-                {
-                    src.foreach_sample(c, move |s| {
-                        for [new_sample] in &interpolator.interpolate([s.to_sample::<f32>()]) {
-                            let new_sample = new_sample.abs() as f64;
-                            if new_sample > *channel_peak {
-                                *channel_peak = new_sample;
-                            }
-                        }
-                    });
-                }
-            }};
-        }
-
-        match self {
-            Mono2F(interpolator) => tp_specialized_impl!(1, interpolator),
-            Stereo2F(interpolator) => tp_specialized_impl!(2, interpolator),
-            Quad2F(interpolator) => tp_specialized_impl!(4, interpolator),
-            Surround2F(interpolator) => tp_specialized_impl!(6, interpolator),
-            OctoSurround2F(interpolator) => tp_specialized_impl!(8, interpolator),
-            Mono4F(interpolator) => tp_specialized_impl!(1, interpolator),
-            Stereo4F(interpolator) => tp_specialized_impl!(2, interpolator),
-            Quad4F(interpolator) => tp_specialized_impl!(4, interpolator),
-            Surround4F(interpolator) => tp_specialized_impl!(6, interpolator),
-            OctoSurround4F(interpolator) => tp_specialized_impl!(8, interpolator),
-            Generic2F(interpolators) => tp_generic_impl!(interpolators),
-            Generic4F(interpolators) => tp_generic_impl!(interpolators),
+impl SpecInterp4F {
+    fn new() -> Self {
+        Self {
+            buf: [0.0; 12],
+            position: 0,
         }
     }
 
     fn reset(&mut self) {
+        self.buf.fill(0.0);
+        self.position = 0;
+    }
+
+    fn interpolate(&mut self, sample: f32) -> [f32; 4] {
+        if self.position == 0 {
+            self.position = 11;
+        } else {
+            self.position -= 1;
+        }
+        self.buf[self.position] = sample;
+
+        let mut out = [0.0f32; 4];
+        for (tap, coeffs) in SPEC_COEFFS_4X.iter().enumerate() {
+            let s = self.buf[(self.position + tap) % 12];
+            out[0] += s * coeffs[0];
+            out[1] += s * coeffs[1];
+            out[2] += s * coeffs[2];
+            out[3] += s * coeffs[3];
+        }
+
+        out
+    }
+}
+
+#[derive(Debug)]
+enum UpsamplingScanner {
+    X4(Vec<SpecInterp4F>),
+}
+
+impl UpsamplingScanner {
+    fn new(rate: u32, channels: usize) -> Option<Self> {
+        if rate >= TARGET_RATE {
+            return None;
+        }
+
+        let mut interps = Vec::with_capacity(channels);
+        for _ in 0..channels {
+            interps.push(SpecInterp4F::new());
+        }
+        Some(Self::X4(interps))
+    }
+
+    fn reset(&mut self) {
         match self {
-            Mono2F(interpolator) => interpolator.reset(),
-            Stereo2F(interpolator) => interpolator.reset(),
-            Quad2F(interpolator) => interpolator.reset(),
-            Surround2F(interpolator) => interpolator.reset(),
-            OctoSurround2F(interpolator) => interpolator.reset(),
-            Mono4F(interpolator) => interpolator.reset(),
-            Stereo4F(interpolator) => interpolator.reset(),
-            Quad4F(interpolator) => interpolator.reset(),
-            Surround4F(interpolator) => interpolator.reset(),
-            OctoSurround4F(interpolator) => interpolator.reset(),
-            Generic2F(interpolators) => interpolators.iter_mut().for_each(InterpF::reset),
-            Generic4F(interpolators) => interpolators.iter_mut().for_each(InterpF::reset),
+            Self::X4(interps) => {
+                for interp in interps {
+                    interp.reset();
+                }
+            }
         }
     }
 }
@@ -150,17 +112,22 @@ impl UpsamplingScanner {
 /// True peak measurement.
 #[derive(Debug)]
 pub struct TruePeak {
-    /// Interpolator/resampler.
-    interp: UpsamplingScanner,
+    scanner: UpsamplingScanner,
+    channels: usize,
 }
 
 impl TruePeak {
     pub fn new(rate: u32, channels: u32) -> Option<Self> {
-        UpsamplingScanner::new(rate, channels).map(|interp| Self { interp })
+        let channels_usize = channels as usize;
+        let scanner = UpsamplingScanner::new(rate, channels_usize)?;
+        Some(Self {
+            scanner,
+            channels: channels_usize,
+        })
     }
 
     pub fn reset(&mut self) {
-        self.interp.reset();
+        self.scanner.reset();
     }
 
     pub fn check_true_peak<'a, T: Sample + 'a, S: crate::Samples<'a, T>>(
@@ -168,12 +135,37 @@ impl TruePeak {
         src: S,
         peaks: &mut [f64],
     ) {
-        self.interp.check_true_peak(src, peaks)
+        assert!(src.channels() == peaks.len());
+        let frames = src.frames();
+        if frames == 0 {
+            return;
+        }
+
+        assert!(self.channels == peaks.len());
+
+        match &mut self.scanner {
+            UpsamplingScanner::X4(interps) => {
+                for ch in 0..self.channels {
+                    let interp = &mut interps[ch];
+                    let peak = &mut peaks[ch];
+                    src.foreach_sample(ch, |s| {
+                        let sample = s.to_sample::<f32>();
+                        let outputs = interp.interpolate(sample);
+                        for v in outputs {
+                            let v = v.abs() as f64;
+                            if v > *peak {
+                                *peak = v;
+                            }
+                        }
+                    });
+                }
+            }
+        }
     }
 
     pub fn seed<'a, T: Sample + 'a, S: crate::Samples<'a, T>>(&mut self, src: S) {
         let mut true_peaks: SmallVec<[f64; 16]> = smallvec![0.0; src.channels()];
-        self.interp.check_true_peak(src, &mut true_peaks)
+        self.check_true_peak(src, &mut true_peaks)
     }
 }
 
