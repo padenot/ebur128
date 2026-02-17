@@ -37,6 +37,7 @@ pub fn energy_to_loudness(energy: f64) -> f64 {
 }
 
 /// Trait for abstracting over interleaved and planar samples.
+#[allow(dead_code)]
 pub trait Samples<'a, S: Sample + 'a>: Sized {
     /// Call the given closure for each sample of the given channel.
     // FIXME: Workaround for TrustedLen / TrustedRandomAccess being unstable
@@ -278,6 +279,7 @@ impl Sample for i32 {
 }
 
 /// An extension-trait to accumulate samples into a frame
+#[allow(dead_code)]
 pub trait FrameAccumulator: Frame {
     fn scale_add(&mut self, other: &Self, coeff: f32);
     fn retain_max_samples(&mut self, other: &Self);
@@ -310,6 +312,7 @@ where
 // making FrameAcc hard to implement for auto-vectorization
 // IndexMut seems to be coming to stdlib, when https://github.com/rust-lang/rust/pull/74989
 // implemented, this trait can be removed
+#[allow(dead_code)]
 pub trait IndexMut {
     type Target;
     fn index_mut(&mut self, i: usize) -> &mut Self::Target;
@@ -338,6 +341,7 @@ index_mut_impl!(4);
 index_mut_impl!(6);
 index_mut_impl!(8);
 
+#[allow(dead_code)]
 pub trait SampleAccumulator: Sample {
     fn scale_add(&mut self, other: Self, coeff: f32);
 }

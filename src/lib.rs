@@ -40,8 +40,6 @@ pub use self::utils::energy_to_loudness;
 
 #[cfg(feature = "internal-tests")]
 pub mod interp;
-#[cfg(not(feature = "internal-tests"))]
-pub(crate) mod interp;
 
 #[cfg(feature = "internal-tests")]
 pub mod true_peak;
